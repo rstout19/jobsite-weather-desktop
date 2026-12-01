@@ -32,3 +32,8 @@
 - Asked: Add the embedded matplotlib hourly weather chart with toolbar, shaded shift, and threshold lines; rerun the three validations; document pip requirements; and commit.
 - Changed: Replaced the chart placeholder with a selected-day matplotlib temperature/gust plot, dual unit-labeled axes, shift-window shading, activity threshold lines, and `NavigationToolbar2Tk`. Added the `matplotlib` install/run/test instructions to `README.md`.
 - Worked: Yes. All three validation tests passed in the workspace `.venv`; a Tk chart smoke test verified the toolbar, overlays, shift shading, and day updates. Pylance reports no missing imports or syntax errors.
+
+## 2026-11-30
+- Asked: Add an Export 7-Day Report button that saves the summary, trade ratings, and shift settings as CSV; rerun the three validation checks; expand README install/run instructions; and commit.
+- Changed: Added a file-dialog CSV export with daily summary rows, hourly forecast rows, activity ratings/explanations, location/timezone/shift metadata, and unit-bearing column headers. Expanded setup instructions in `README.md`.
+- Worked: Yes. All three validation tests passed; the CSV smoke test verified seven daily summaries, 168 hourly rows, unit-labeled columns, ratings, and shift metadata.

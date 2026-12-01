@@ -1,5 +1,6 @@
 """Stage three weather ratings and day details for the Jobsite Weather Planner."""
 
+import csv
 import json
 import http.client
 import math
@@ -7,7 +8,7 @@ import queue
 import threading
 from datetime import date, datetime, timedelta
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, ttk
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -44,6 +45,35 @@ RATING_COLORS = {
     "No-Go": "#f8d7da",
     "No rating": "#e9ecef",
 }
+REPORT_COLUMNS = (
+    "Row type",
+    "Site",
+    "Latitude (degrees)",
+    "Longitude (degrees)",
+    "Forecast timezone",
+    "Shift start (local)",
+    "Shift end (local)",
+    "Cold-weather plan",
+    "Forecast source",
+    "Exported at (local)",
+    "Forecast date (local)",
+    "Forecast time (local)",
+    "Temperature (°F)",
+    "Wind speed (mph)",
+    "Wind gust (mph)",
+    "Precipitation (in/hr)",
+    "Daily high temperature (°F)",
+    "Pre-shift overnight low (°F)",
+    "Daily precipitation total (in)",
+    "Daily maximum wind gust (mph)",
+    "Crane lifts rating",
+    "Crane lifts explanation",
+    "Concrete pours rating",
+    "Concrete pours explanation",
+    "Roofing rating",
+    "Roofing explanation",
+    "Data completeness notes",
+)
 
 
 class ForecastError(Exception):
@@ -134,8 +164,16 @@ def fetch_forecast(latitude, longitude):
     return {
         "days": days,
         "timezone": payload.get("timezone") or "Local time",
-        "latitude": payload.get("latitude", None),
-        "longitude": payload.get("longitude", None),
+        "latitude": (
+            payload.get("latitude")
+            if payload.get("latitude") is not None
+            else latitude
+        ),
+        "longitude": (
+            payload.get("longitude")
+            if payload.get("longitude") is not None
+            else longitude
+        ),
     }
 
 
@@ -322,6 +360,11 @@ class WeatherPlannerApp:
         self.selected_day = 0
         self.forecast_days = None
         self.forecast_timezone = None
+        self.forecast_location = self.city_var.get()
+        self.forecast_coordinates = (
+            CITY_PRESETS["Provo, UT"][0],
+            CITY_PRESETS["Provo, UT"][1],
+        )
         self.fetch_queue = queue.Queue()
         self.fetch_in_progress = False
 
@@ -403,6 +446,11 @@ class WeatherPlannerApp:
             variable=self.cold_plan_var,
             command=self._on_cold_plan_change,
         ).grid(row=1, column=4, sticky="w")
+        ttk.Button(
+            controls,
+            text="Export 7-Day Report",
+            command=self._export_report,
+        ).grid(row=1, column=5, sticky="ew")
 
         for column in (0, 1, 2, 3):
             controls.columnconfigure(column, weight=1 if column == 0 else 0)
@@ -880,6 +928,164 @@ class WeatherPlannerApp:
             )
         self._update_weather_chart(day, rows)
 
+    @staticmethod
+    def _aggregate_value(rows, field, operation):
+        values = [row[field] for row in rows if row.get(field) is not None]
+        return operation(values) if values else ""
+
+    def _build_report_rows(self):
+        exported_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        if self.forecast_days is None:
+            try:
+                latitude = float(self.latitude_var.get().strip())
+            except ValueError:
+                latitude = self.latitude_var.get().strip()
+            try:
+                longitude = float(self.longitude_var.get().strip())
+            except ValueError:
+                longitude = self.longitude_var.get().strip()
+            location = self._location_label(
+                latitude, longitude
+            ) if isinstance(latitude, float) and isinstance(longitude, float) else "Custom coordinates"
+            timezone = "Placeholder preview"
+            source = "Placeholder preview"
+        else:
+            location = self.forecast_location
+            latitude, longitude = self.forecast_coordinates
+            timezone = self.forecast_timezone or "Local time"
+            source = "Open-Meteo live forecast"
+
+        base_row = {
+            "Site": location,
+            "Latitude (degrees)": latitude,
+            "Longitude (degrees)": longitude,
+            "Forecast timezone": timezone,
+            "Shift start (local)": "07:00",
+            "Shift end (local)": "17:00",
+            "Cold-weather plan": "Yes" if self.cold_plan_var.get() else "No",
+            "Forecast source": source,
+            "Exported at (local)": exported_at,
+        }
+        report_rows = []
+        for day, hourly_rows, _summary, _is_placeholder in self._get_day_entries():
+            daily_results = rate_daily_activities(
+                hourly_rows, cold_weather_plan=self.cold_plan_var.get()
+            )
+            overnight_rows = [
+                row for row in hourly_rows if row["time"] < "07:00"
+            ]
+            completeness_notes = []
+            for field, label in (
+                ("temperature", "Temperature"),
+                ("wind_speed", "Wind speed"),
+                ("wind_gust", "Wind gust"),
+                ("precipitation", "Precipitation"),
+            ):
+                available_count = sum(
+                    row[field] is not None for row in hourly_rows
+                )
+                if available_count != len(hourly_rows):
+                    completeness_notes.append(
+                        f"{label}: {available_count}/{len(hourly_rows)} hourly values"
+                    )
+            if not overnight_rows:
+                completeness_notes.append("Pre-shift overnight low: unavailable")
+
+            daily_row = dict(base_row)
+            daily_row.update(
+                {
+                    "Row type": "Daily summary",
+                    "Forecast date (local)": day,
+                    "Daily high temperature (°F)": self._aggregate_value(
+                        hourly_rows, "temperature", max
+                    ),
+                    "Pre-shift overnight low (°F)": self._aggregate_value(
+                        overnight_rows, "temperature", min
+                    ),
+                    "Daily precipitation total (in)": self._aggregate_value(
+                        hourly_rows, "precipitation", sum
+                    ),
+                    "Daily maximum wind gust (mph)": self._aggregate_value(
+                        hourly_rows, "wind_gust", max
+                    ),
+                    "Data completeness notes": "; ".join(completeness_notes),
+                }
+            )
+            for activity, (rating, explanation, _hourly_results) in daily_results.items():
+                daily_row[f"{activity} rating"] = rating
+                daily_row[f"{activity} explanation"] = explanation
+            report_rows.append(daily_row)
+
+            hourly_activity_results = {
+                activity: {
+                    time: (rating, explanation)
+                    for time, rating, explanation in results
+                }
+                for activity, (_rating, _explanation, results) in daily_results.items()
+            }
+            for hourly_row in hourly_rows:
+                output_row = dict(base_row)
+                output_row.update(
+                    {
+                        "Row type": "Hourly forecast",
+                        "Forecast date (local)": day,
+                        "Forecast time (local)": hourly_row["time"],
+                        "Temperature (°F)": (
+                            hourly_row["temperature"]
+                            if hourly_row["temperature"] is not None
+                            else ""
+                        ),
+                        "Wind speed (mph)": (
+                            hourly_row["wind_speed"]
+                            if hourly_row["wind_speed"] is not None
+                            else ""
+                        ),
+                        "Wind gust (mph)": (
+                            hourly_row["wind_gust"]
+                            if hourly_row["wind_gust"] is not None
+                            else ""
+                        ),
+                        "Precipitation (in/hr)": (
+                            hourly_row["precipitation"]
+                            if hourly_row["precipitation"] is not None
+                            else ""
+                        ),
+                    }
+                )
+                for activity in ACTIVITIES:
+                    result = hourly_activity_results[activity].get(hourly_row["time"])
+                    if result is None:
+                        output_row[f"{activity} rating"] = "Outside shift"
+                        output_row[f"{activity} explanation"] = (
+                            "Outside the active 07:00-17:00 shift."
+                        )
+                    else:
+                        output_row[f"{activity} rating"] = result[0]
+                        output_row[f"{activity} explanation"] = result[1]
+                report_rows.append(output_row)
+        return report_rows
+
+    def _export_report(self):
+        destination = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Export 7-Day Weather Report",
+            initialfile=f"jobsite-weather-report-{date.today().isoformat()}.csv",
+            defaultextension=".csv",
+            filetypes=(("CSV files", "*.csv"),),
+        )
+        if not destination:
+            return
+
+        try:
+            with open(destination, "w", newline="", encoding="utf-8-sig") as output_file:
+                writer = csv.DictWriter(output_file, fieldnames=REPORT_COLUMNS)
+                writer.writeheader()
+                writer.writerows(self._build_report_rows())
+        except (OSError, csv.Error) as error:
+            self.status_var.set(f"Could not export the report: {error}")
+            return
+        self.status_var.set(f"Seven-day report exported to {destination}")
+
     def _start_fetch(self):
         if self.fetch_in_progress:
             return
@@ -899,14 +1105,25 @@ class WeatherPlannerApp:
         self.fetch_in_progress = True
         self.fetch_button.configure(state="disabled")
         self.status_var.set("Fetching seven days of hourly data from Open-Meteo...")
+        location_label = self._location_label(latitude, longitude)
         worker = threading.Thread(
             target=self._fetch_in_background,
-            args=(latitude, longitude),
+            args=(latitude, longitude, location_label),
             daemon=True,
         )
         worker.start()
 
-    def _fetch_in_background(self, latitude, longitude):
+    @staticmethod
+    def _location_label(latitude, longitude):
+        for city, coordinates in CITY_PRESETS.items():
+            if (
+                math.isclose(latitude, coordinates[0], abs_tol=0.0001)
+                and math.isclose(longitude, coordinates[1], abs_tol=0.0001)
+            ):
+                return city
+        return "Custom coordinates"
+
+    def _fetch_in_background(self, latitude, longitude, location_label):
         try:
             result = fetch_forecast(latitude, longitude)
         except ForecastError as error:
@@ -916,6 +1133,7 @@ class WeatherPlannerApp:
                 ("error", f"Open-Meteo returned unexpected forecast data: {error}")
             )
         else:
+            result["location"] = location_label
             self.fetch_queue.put(("success", result))
 
     def _poll_fetch_results(self):
@@ -937,6 +1155,11 @@ class WeatherPlannerApp:
             else:
                 self.forecast_days = result["days"]
                 self.forecast_timezone = result["timezone"]
+                self.forecast_location = result["location"]
+                self.forecast_coordinates = (
+                    result["latitude"],
+                    result["longitude"],
+                )
                 self.selected_day = 0
                 self._render_forecast_cards()
                 self._refresh_selected_day()
