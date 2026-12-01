@@ -22,3 +22,8 @@
 - Asked: Build Stage 2 live seven-day Open-Meteo fetching with specified units and offline handling, log the request, and commit the work.
 - Changed: Added asynchronous `urllib.request` fetching with the specified hourly fields, Fahrenheit/mph/inch units, automatic timezone, coordinate validation, response validation, live hourly and daily weather display, and clear network/API errors that preserve the last successful forecast. Live activity ratings remain labeled as pending Stage 3.
 - Worked: Yes. Pylance and `py_compile` reported no syntax errors; mocked seven-day API and offline cases passed; the Tkinter window stayed running during a brief startup check. The live endpoint could not be verified because this environment's Python certificate trust failed SSL verification; the failure is surfaced clearly and verification is not bypassed.
+
+## 2026-11-30
+- Asked: Implement Stage 3 activity threshold rules and clickable day details, verify all three spec validation cases, record expected/actual results, and commit.
+- Changed: Added hourly and daily Go/Caution/No-Go/No rating functions for crane lifts, concrete pours, and roofing; missing-data handling; pre-shift overnight lows; clickable forecast cards; daily explanations; and per-hour activity results in the detail table. Added `test_validation.py` and recorded the expected/actual test outcomes in `spec.md`.
+- Worked: Yes. All three validation tests passed, including tested threshold boundaries, daily worst-rating aggregation, missing-field behavior, and exclusion of pre-07:00 data from ratings.

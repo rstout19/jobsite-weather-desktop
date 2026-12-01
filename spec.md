@@ -49,6 +49,14 @@ Help a construction crew review forecast conditions and make informed daily work
 2. **Concrete and roofing boundaries:** Concrete at 39.9°F with precipitation below 0.01 in/hr is Caution; at 34.9°F it is No-Go without a cold-weather plan; with the plan selected, 20.0°F is Caution and 19.9°F is No-Go. Concrete above 89°F or precipitation exactly 0.01 in/hr is Caution. Roofing at 35.0°F and 40.0°F is Caution, strictly between 40.0°F and 95.0°F is Go (assuming safe gust and precipitation), 95.0°F and 100.0°F is Caution, and below 35.0°F or above 100.0°F is No-Go.
 3. **Missing values and pre-shift data:** A null required field in any active-shift hour makes only the dependent activity's daily result No rating. A low temperature before 07:00 is displayed separately and does not change that day's rating.
 
+## Validation results
+
+| Case | Expected | Actual |
+| --- | --- | --- |
+| Crane thresholds and daily aggregation | 19.9 mph = Go; 20.0 and 24.9 mph = Caution; 25.0 mph = No-Go; daily result is the worst hourly result (No-Go). | All four hourly boundaries matched; daily result was No-Go. **PASS** |
+| Concrete and roofing boundaries | Concrete cold-plan, hot-temperature, and precipitation boundaries match the specified bands; roofing boundaries at 35.0°F, 40.0°F, 95.0°F, and 100.0°F are Caution, with values outside 35–100°F No-Go. | All tested concrete and roofing threshold cases matched the expected ratings. **PASS** |
+| Missing values and pre-shift data | Missing required active-shift data gives No rating only for affected activities; pre-07:00 low is displayed separately and does not affect the daily rating. | Crane lifts and roofing returned No rating for missing gust; concrete remained Go. The 5.0°F pre-shift low was reported separately, and removing that row did not change the rating. **PASS** |
+
 ## Out of scope
 
 - Replacing a site-specific safety assessment or automatically authorizing work.

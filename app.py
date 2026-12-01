@@ -1,4 +1,4 @@
-"""Stage two Open-Meteo integration for the Jobsite Weather Planner."""
+"""Stage three weather ratings and day details for the Jobsite Weather Planner."""
 
 import json
 import http.client
@@ -22,25 +22,18 @@ CITY_PRESETS = {
 }
 
 FORECASTS = [
-    {"high": 84, "low": 48, "gust": 18, "precip_total": 0.00, "ratings": ("Go", "Go", "Caution")},
-    {"high": 79, "low": 44, "gust": 22, "precip_total": 0.02, "ratings": ("Caution", "Caution", "No-Go")},
-    {"high": 73, "low": 41, "gust": 14, "precip_total": 0.00, "ratings": ("Go", "Go", "Go")},
-    {"high": 68, "low": 38, "gust": 26, "precip_total": 0.01, "ratings": ("No-Go", "Caution", "No-Go")},
-    {"high": 76, "low": 45, "gust": 17, "precip_total": 0.00, "ratings": ("Go", "Go", "Caution")},
-    {"high": 81, "low": 50, "gust": 19, "precip_total": 0.03, "ratings": ("Go", "Caution", "Caution")},
-    {"high": 86, "low": 53, "gust": 13, "precip_total": 0.00, "ratings": ("Go", "Go", "Go")},
-]
-
-HOURLY_PLACEHOLDERS = [
-    {"time": "07:00", "temperature": 52, "wind_speed": 5, "wind_gust": 7, "precipitation": 0.00},
-    {"time": "09:00", "temperature": 61, "wind_speed": 8, "wind_gust": 11, "precipitation": 0.00},
-    {"time": "11:00", "temperature": 72, "wind_speed": 12, "wind_gust": 15, "precipitation": 0.00},
-    {"time": "13:00", "temperature": 81, "wind_speed": 15, "wind_gust": 18, "precipitation": 0.00},
-    {"time": "15:00", "temperature": 84, "wind_speed": 13, "wind_gust": 16, "precipitation": 0.00},
-    {"time": "16:00", "temperature": 82, "wind_speed": 11, "wind_gust": 14, "precipitation": 0.00},
+    {"high": 84, "low": 48, "gust": 18, "precip_total": 0.00},
+    {"high": 79, "low": 44, "gust": 22, "precip_total": 0.02},
+    {"high": 73, "low": 41, "gust": 14, "precip_total": 0.00},
+    {"high": 68, "low": 38, "gust": 26, "precip_total": 0.01},
+    {"high": 76, "low": 45, "gust": 17, "precip_total": 0.00},
+    {"high": 81, "low": 50, "gust": 19, "precip_total": 0.03},
+    {"high": 86, "low": 53, "gust": 13, "precip_total": 0.00},
 ]
 
 HOURLY_FIELDS = ("temperature_2m", "wind_speed_10m", "wind_gusts_10m", "precipitation")
+ACTIVITIES = ("Crane lifts", "Concrete pours", "Roofing")
+RATING_ORDER = {"Go": 0, "Caution": 1, "No-Go": 2, "No rating": 3}
 RATING_COLORS = {
     "Go": "#dff3e7",
     "Caution": "#fff0c2",
@@ -142,6 +135,171 @@ def fetch_forecast(latitude, longitude):
     }
 
 
+def make_placeholder_rows(forecast):
+    """Create one day of synthetic hourly conditions for the layout preview."""
+    rows = []
+    for hour in range(24):
+        if hour < 7:
+            temperature = forecast["low"]
+        else:
+            progress = min((hour - 7) / 9, 1)
+            temperature = forecast["low"] + (
+                forecast["high"] - forecast["low"]
+            ) * progress
+        gust = forecast["gust"]
+        rows.append(
+            {
+                "time": f"{hour:02d}:00",
+                "temperature": temperature,
+                "wind_speed": gust * 0.65,
+                "wind_gust": gust,
+                "precipitation": forecast["precip_total"] / 24,
+            }
+        )
+    return rows
+
+
+def rate_hourly(activity, weather, cold_weather_plan=False):
+    """Return an hourly activity rating and the threshold reason."""
+    required = {
+        "Crane lifts": (("wind_gust", "wind gust (mph)"),),
+        "Concrete pours": (
+            ("temperature", "temperature (°F)"),
+            ("precipitation", "precipitation (in/hr)"),
+        ),
+        "Roofing": (
+            ("wind_gust", "wind gust (mph)"),
+            ("temperature", "temperature (°F)"),
+            ("precipitation", "precipitation (in/hr)"),
+        ),
+    }
+    if activity not in required:
+        raise ValueError(f"Unknown activity: {activity}")
+
+    missing = [label for key, label in required[activity] if weather.get(key) is None]
+    if missing:
+        return "No rating", f"Missing required {' and '.join(missing)}."
+
+    caution_reasons = []
+    no_go_reasons = []
+    if activity == "Crane lifts":
+        gust = weather["wind_gust"]
+        if gust >= 25:
+            no_go_reasons.append("Gusts >=25 mph.")
+        elif gust >= 20:
+            caution_reasons.append("Gusts 20-<25 mph.")
+        else:
+            return "Go", "Gusts <20 mph."
+
+    elif activity == "Concrete pours":
+        temperature = weather["temperature"]
+        precipitation = weather["precipitation"]
+        if temperature < 20:
+            no_go_reasons.append("Temperature <20°F.")
+        elif temperature < 35 and not cold_weather_plan:
+            no_go_reasons.append("Temperature <35°F without a cold-weather plan.")
+        elif temperature < 35:
+            caution_reasons.append("Temperature 20-<35°F with a cold-weather plan.")
+        elif temperature < 40:
+            caution_reasons.append("Temperature 35-<40°F.")
+        elif temperature > 89:
+            caution_reasons.append("Temperature >89°F.")
+        if precipitation >= 0.01:
+            caution_reasons.append("Precipitation >=0.01 in/hr.")
+        if not caution_reasons and not no_go_reasons:
+            return "Go", "Temperature 40-89°F and precipitation <0.01 in/hr."
+
+    else:
+        gust = weather["wind_gust"]
+        temperature = weather["temperature"]
+        precipitation = weather["precipitation"]
+        if gust >= 20:
+            no_go_reasons.append("Gusts >=20 mph.")
+        elif gust >= 16:
+            caution_reasons.append("Gusts 16-<20 mph.")
+        if temperature < 35:
+            no_go_reasons.append("Temperature <35°F.")
+        elif temperature > 100:
+            no_go_reasons.append("Temperature >100°F.")
+        elif 35 <= temperature <= 40:
+            caution_reasons.append("Temperature 35-40°F.")
+        elif 95 <= temperature <= 100:
+            caution_reasons.append("Temperature 95-100°F.")
+        if precipitation >= 0.01:
+            caution_reasons.append("Precipitation >=0.01 in/hr.")
+        if not caution_reasons and not no_go_reasons:
+            return "Go", "Gusts <16 mph, temperature >40°F and <95°F, precipitation <0.01 in/hr."
+
+    if no_go_reasons:
+        return "No-Go", " ".join(no_go_reasons + caution_reasons)
+    if caution_reasons:
+        return "Caution", " ".join(caution_reasons)
+    raise ValueError(f"No rating rule matched for {activity}.")
+
+
+def rate_daily(activity, hourly_rows, cold_weather_plan=False):
+    """Rate an activity from its worst valid hourly result during the crew shift."""
+    shift_rows = [
+        row for row in hourly_rows
+        if isinstance(row.get("time"), str) and "07:00" <= row["time"] < "17:00"
+    ]
+    if not shift_rows:
+        return "No rating", "No hourly forecast values in the 07:00-17:00 shift.", []
+
+    hourly_results = []
+    for row in shift_rows:
+        rating, reason = rate_hourly(activity, row, cold_weather_plan)
+        hourly_results.append((row["time"], rating, reason))
+
+    expected_hours = {f"{hour:02d}:00" for hour in range(7, 17)}
+    observed_hours = {row["time"] for row in shift_rows}
+    missing_hours = sorted(expected_hours - observed_hours)
+    if missing_hours or any(rating == "No rating" for _, rating, _ in hourly_results):
+        missing_details = [
+            f"{time}: {reason}"
+            for time, rating, reason in hourly_results
+            if rating == "No rating"
+        ]
+        if missing_hours:
+            missing_details.insert(
+                0, f"Missing forecast hour(s): {', '.join(missing_hours)}."
+            )
+        return "No rating", " ".join(missing_details), hourly_results
+
+    worst_rating = max(
+        (rating for _, rating, _ in hourly_results),
+        key=RATING_ORDER.__getitem__,
+    )
+    triggers = {}
+    for time, rating, reason in hourly_results:
+        if rating == worst_rating:
+            triggers.setdefault(reason, time)
+    explanation = " ".join(
+        f"{time}: {reason}" for reason, time in triggers.items()
+    )
+    return worst_rating, explanation, hourly_results
+
+
+def rate_daily_activities(hourly_rows, cold_weather_plan=False):
+    return {
+        activity: rate_daily(activity, hourly_rows, cold_weather_plan)
+        for activity in ACTIVITIES
+    }
+
+
+def format_overnight_low(hourly_rows):
+    overnight_rows = [row for row in hourly_rows if row["time"] < "07:00"]
+    values = [
+        row["temperature"]
+        for row in overnight_rows
+        if row["temperature"] is not None
+    ]
+    if not values:
+        return "Unavailable"
+    prefix = "Partial: " if len(values) != len(overnight_rows) else ""
+    return f"{prefix}{min(values):.1f} °F"
+
+
 class WeatherPlannerApp:
     def __init__(self, root):
         self.root = root
@@ -155,7 +313,7 @@ class WeatherPlannerApp:
         self.longitude_var = tk.StringVar(value=f"{CITY_PRESETS['Provo, UT'][1]:.4f}")
         self.cold_plan_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(
-            value="Stage two ready: fetch live weather; activity ratings are still placeholder data."
+            value="Stage three ready: activity ratings use hourly threshold rules."
         )
         self.selected_day = 0
         self.forecast_days = None
@@ -240,6 +398,7 @@ class WeatherPlannerApp:
             controls,
             text="Cold-weather plan",
             variable=self.cold_plan_var,
+            command=self._on_cold_plan_change,
         ).grid(row=1, column=4, sticky="w")
 
         for column in (0, 1, 2, 3):
@@ -277,7 +436,7 @@ class WeatherPlannerApp:
         self.detail_panel = ttk.Frame(body, style="Card.TFrame", padding=14)
         self.detail_panel.grid(row=0, column=1, sticky="nsew")
         self.detail_panel.columnconfigure(0, weight=1)
-        self.detail_panel.rowconfigure(3, weight=1)
+        self.detail_panel.rowconfigure(5, weight=1)
         self._build_day_detail()
 
     def _get_day_entries(self):
@@ -286,26 +445,21 @@ class WeatherPlannerApp:
             entries = []
             for index, forecast in enumerate(FORECASTS):
                 day = (today + timedelta(days=index)).isoformat()
+                rows = make_placeholder_rows(forecast)
                 summary = {
                     "high": f"{forecast['high']} °F",
                     "low": f"{forecast['low']} °F",
                     "gust": f"{forecast['gust']} mph",
                     "precip_total": f"{forecast['precip_total']:.2f} in",
-                    "ratings": forecast["ratings"],
                 }
-                entries.append((day, HOURLY_PLACEHOLDERS, summary, True))
+                entries.append((day, rows, summary, True))
             return entries
 
         entries = []
         for day, rows in sorted(self.forecast_days.items()):
             summary = {
                 "high": self._format_aggregate(rows, "temperature", max, "°F"),
-                "low": self._format_aggregate(
-                    [row for row in rows if row["time"] < "07:00"],
-                    "temperature",
-                    min,
-                    "°F",
-                ),
+                "low": format_overnight_low(rows),
                 "gust": self._format_aggregate(rows, "wind_gust", max, "mph"),
                 "precip_total": self._format_precipitation_total(rows),
             }
@@ -336,12 +490,14 @@ class WeatherPlannerApp:
 
         entries = self._get_day_entries()
         for index, entry in enumerate(entries):
-            day, summary, is_placeholder = entry[0], entry[2], entry[3]
+            day, rows, summary = entry[:3]
             try:
                 forecast_date = date.fromisoformat(day)
             except ValueError:
                 forecast_date = day
-            rating_values = summary.get("ratings") if is_placeholder else None
+            rating_values = rate_daily_activities(
+                rows, cold_weather_plan=self.cold_plan_var.get()
+            )
             self._add_day_card(index, forecast_date, summary, rating_values)
             if index < len(entries) - 1:
                 ttk.Separator(self.days_panel, orient="horizontal").grid(
@@ -379,24 +535,43 @@ class WeatherPlannerApp:
 
         ratings_frame = ttk.Frame(card, style="Card.TFrame")
         ratings_frame.grid(row=0, column=2, rowspan=2, sticky="e", padx=(6, 0))
-        if ratings:
-            for activity, rating in zip(("Crane", "Concrete", "Roofing"), ratings):
-                tk.Label(
-                    ratings_frame,
-                    text=f"{activity}: {rating} (placeholder)",
-                    background=RATING_COLORS[rating],
-                    foreground="#172b4d",
-                    padx=5,
-                    pady=2,
-                    font=("TkDefaultFont", 8, "bold"),
-                ).pack(anchor="e", pady=1)
-        else:
-            for activity in ("Crane lifts", "Concrete pours", "Roofing"):
-                ttk.Label(
-                    ratings_frame,
-                    text=f"{activity}: Stage 3 pending",
-                    style="Muted.TLabel",
-                ).pack(anchor="e")
+        for activity in ACTIVITIES:
+            rating, reason = ratings[activity][:2]
+            tk.Label(
+                ratings_frame,
+                text=f"{activity}: {rating} - {reason}",
+                background=RATING_COLORS[rating],
+                foreground="#172b4d",
+                padx=5,
+                pady=2,
+                wraplength=250,
+                justify="left",
+                anchor="w",
+                font=("TkDefaultFont", 8, "bold"),
+            ).pack(anchor="e", fill="x", pady=1)
+
+        self._bind_day_card_click(card, index)
+
+    def _bind_day_card_click(self, widget, day_index):
+        widget.configure(cursor="hand2")
+        widget.bind(
+            "<Button-1>",
+            lambda _event, selected_index=day_index: self._select_day(selected_index),
+        )
+        for child in widget.winfo_children():
+            self._bind_day_card_click(child, day_index)
+
+    def _select_day(self, day_index):
+        self.selected_day = day_index
+        self._refresh_selected_day()
+        entries = self._get_day_entries()
+        if entries:
+            day = entries[day_index][0]
+            self.status_var.set(f"Showing hourly forecast and ratings for {day}.")
+
+    def _on_cold_plan_change(self):
+        self._render_forecast_cards()
+        self._refresh_selected_day()
 
     def _build_day_detail(self):
         detail_header = ttk.Frame(self.detail_panel, style="Card.TFrame")
@@ -427,16 +602,47 @@ class WeatherPlannerApp:
             self.metric_values[key].pack(anchor="w", pady=(3, 0))
             metrics.columnconfigure(column, weight=1)
 
-        ttk.Label(self.detail_panel, text="Hourly conditions", style="Section.TLabel").grid(
-            row=2, column=0, sticky="w", pady=(0, 6)
+        ttk.Label(self.detail_panel, text="Daily activity ratings", style="Section.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(0, 4)
+        )
+        self.activity_results_frame = ttk.Frame(self.detail_panel, style="Card.TFrame")
+        self.activity_results_frame.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        self.activity_result_labels = {}
+        for activity in ACTIVITIES:
+            label = tk.Label(
+                self.activity_results_frame,
+                text="",
+                background=RATING_COLORS["No rating"],
+                foreground="#172b4d",
+                padx=6,
+                pady=3,
+                wraplength=560,
+                justify="left",
+                anchor="w",
+                font=("TkDefaultFont", 9),
+            )
+            label.pack(fill="x", pady=1)
+            self.activity_result_labels[activity] = label
+
+        ttk.Label(self.detail_panel, text="Hourly conditions and ratings", style="Section.TLabel").grid(
+            row=4, column=0, sticky="w", pady=(0, 6)
         )
         table_frame = ttk.Frame(self.detail_panel, style="Card.TFrame")
-        table_frame.grid(row=3, column=0, sticky="nsew")
+        table_frame.grid(row=5, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1)
         table_frame.rowconfigure(0, weight=1)
         self.hourly_table = ttk.Treeview(
             table_frame,
-            columns=("time", "temperature", "wind_speed", "wind_gust", "precipitation"),
+            columns=(
+                "time",
+                "temperature",
+                "wind_speed",
+                "wind_gust",
+                "precipitation",
+                "crane",
+                "concrete",
+                "roofing",
+            ),
             show="headings",
             height=8,
         )
@@ -446,18 +652,28 @@ class WeatherPlannerApp:
             ("wind_speed", "Wind speed (mph)", 120),
             ("wind_gust", "Wind gust (mph)", 120),
             ("precipitation", "Precipitation (in/hr)", 150),
+            ("crane", "Crane lifts", 180),
+            ("concrete", "Concrete pours", 200),
+            ("roofing", "Roofing", 180),
         ):
             self.hourly_table.heading(column, text=heading)
             self.hourly_table.column(column, width=width, anchor="center")
         self.hourly_table.grid(row=0, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(
+        vertical_scrollbar = ttk.Scrollbar(
             table_frame, orient="vertical", command=self.hourly_table.yview
         )
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self.hourly_table.configure(yscrollcommand=scrollbar.set)
+        vertical_scrollbar.grid(row=0, column=1, sticky="ns")
+        horizontal_scrollbar = ttk.Scrollbar(
+            table_frame, orient="horizontal", command=self.hourly_table.xview
+        )
+        horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
+        self.hourly_table.configure(
+            yscrollcommand=vertical_scrollbar.set,
+            xscrollcommand=horizontal_scrollbar.set,
+        )
 
         chart_frame = ttk.Frame(self.detail_panel, style="Card.TFrame")
-        chart_frame.grid(row=4, column=0, sticky="ew", pady=(12, 0))
+        chart_frame.grid(row=6, column=0, sticky="ew", pady=(12, 0))
         ttk.Label(chart_frame, text="Hourly chart preview", style="Section.TLabel").pack(
             anchor="w", pady=(0, 5)
         )
@@ -540,10 +756,7 @@ class WeatherPlannerApp:
         if is_placeholder:
             overnight_low = summary["low"]
         else:
-            overnight_rows = [row for row in rows if row["time"] < "07:00"]
-            overnight_low = self._format_aggregate(
-                overnight_rows, "temperature", min, "°F"
-            )
+            overnight_low = format_overnight_low(rows)
         self.overnight_label.configure(
             text=f"Pre-shift overnight low (00:00-07:00): {overnight_low}"
         )
@@ -563,8 +776,31 @@ class WeatherPlannerApp:
         for key, value in metric_text.items():
             self.metric_values[key].configure(text=value)
 
+        daily_results = rate_daily_activities(
+            rows, cold_weather_plan=self.cold_plan_var.get()
+        )
+        hourly_results = {}
+        for activity, (rating, reason, activity_hours) in daily_results.items():
+            self.activity_result_labels[activity].configure(
+                text=f"{activity}: {rating} - {reason}",
+                background=RATING_COLORS[rating],
+            )
+            hourly_results[activity] = {
+                time: (hourly_rating, hourly_reason)
+                for time, hourly_rating, hourly_reason in activity_hours
+            }
+
         self.hourly_table.delete(*self.hourly_table.get_children())
         for row in rows:
+            time = row["time"]
+            activity_cells = []
+            for activity in ACTIVITIES:
+                result = hourly_results[activity].get(time)
+                if result is None:
+                    activity_cells.append("Outside shift")
+                else:
+                    hourly_rating, hourly_reason = result
+                    activity_cells.append(f"{hourly_rating} - {hourly_reason}")
             self.hourly_table.insert(
                 "",
                 "end",
@@ -574,6 +810,7 @@ class WeatherPlannerApp:
                     self._format_hourly_value(row["wind_speed"], "mph"),
                     self._format_hourly_value(row["wind_gust"], "mph"),
                     self._format_hourly_value(row["precipitation"], "in/hr", 2),
+                    *activity_cells,
                 ),
             )
 
@@ -645,7 +882,7 @@ class WeatherPlannerApp:
                 self.status_var.set(
                     f"Live forecast loaded for {len(self.forecast_days)} days "
                     f"({self.forecast_timezone}).{day_note} "
-                    "Daily activity ratings are pending Stage 3."
+                    "Daily activity ratings are calculated from the hourly data."
                 )
 
         self.root.after(100, self._poll_fetch_results)
