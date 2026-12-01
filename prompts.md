@@ -27,3 +27,8 @@
 - Asked: Implement Stage 3 activity threshold rules and clickable day details, verify all three spec validation cases, record expected/actual results, and commit.
 - Changed: Added hourly and daily Go/Caution/No-Go/No rating functions for crane lifts, concrete pours, and roofing; missing-data handling; pre-shift overnight lows; clickable forecast cards; daily explanations; and per-hour activity results in the detail table. Added `test_validation.py` and recorded the expected/actual test outcomes in `spec.md`.
 - Worked: Yes. All three validation tests passed, including tested threshold boundaries, daily worst-rating aggregation, missing-field behavior, and exclusion of pre-07:00 data from ratings.
+
+## 2026-11-30
+- Asked: Add the embedded matplotlib hourly weather chart with toolbar, shaded shift, and threshold lines; rerun the three validations; document pip requirements; and commit.
+- Changed: Replaced the chart placeholder with a selected-day matplotlib temperature/gust plot, dual unit-labeled axes, shift-window shading, activity threshold lines, and `NavigationToolbar2Tk`. Added the `matplotlib` install/run/test instructions to `README.md`.
+- Worked: Yes. All three validation tests passed in the workspace `.venv`; a Tk chart smoke test verified the toolbar, overlays, shift shading, and day updates. Pylance reports no missing imports or syntax errors.

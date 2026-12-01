@@ -12,6 +12,10 @@ from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+import matplotlib.dates as mdates
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.figure import Figure
+
 
 CITY_PRESETS = {
     "Provo, UT": (40.2338, -111.6585),
@@ -326,7 +330,6 @@ class WeatherPlannerApp:
         self._build_controls()
         self._build_status()
         self._build_forecast_layout()
-        self._draw_chart_placeholder()
         self.root.after(100, self._poll_fetch_results)
 
     def _configure_styles(self):
@@ -674,63 +677,125 @@ class WeatherPlannerApp:
 
         chart_frame = ttk.Frame(self.detail_panel, style="Card.TFrame")
         chart_frame.grid(row=6, column=0, sticky="ew", pady=(12, 0))
-        ttk.Label(chart_frame, text="Hourly chart preview", style="Section.TLabel").pack(
+        ttk.Label(chart_frame, text="Hourly weather chart", style="Section.TLabel").pack(
             anchor="w", pady=(0, 5)
         )
-        self.chart = tk.Canvas(
-            chart_frame,
-            height=165,
-            background="#fbfcfe",
-            highlightthickness=1,
-            highlightbackground="#dce3ec",
+        self.chart_figure = Figure(figsize=(7.4, 3.2), dpi=100, constrained_layout=True)
+        self.temperature_axis = self.chart_figure.add_subplot(111)
+        self.gust_axis = self.temperature_axis.twinx()
+        self.chart_canvas = FigureCanvasTkAgg(self.chart_figure, master=chart_frame)
+        self.chart_canvas.get_tk_widget().pack(fill="both", expand=True)
+        toolbar_frame = ttk.Frame(chart_frame)
+        toolbar_frame.pack(fill="x")
+        self.chart_toolbar = NavigationToolbar2Tk(
+            self.chart_canvas, toolbar_frame, pack_toolbar=False
         )
-        self.chart.pack(fill="x", expand=True)
-        self.chart.bind("<Configure>", self._draw_chart_placeholder)
+        self.chart_toolbar.update()
+        self.chart_toolbar.pack(side=tk.LEFT, fill="x", expand=True)
         self._refresh_selected_day()
 
-    def _draw_chart_placeholder(self, _event=None):
-        canvas = self.chart
-        canvas.delete("all")
-        width = max(canvas.winfo_width(), 420)
-        height = max(canvas.winfo_height(), 150)
-        left, right, top, bottom = 54, width - 46, 26, height - 31
+    def _update_weather_chart(self, day, rows):
+        temperature_axis = self.temperature_axis
+        gust_axis = self.gust_axis
+        temperature_axis.clear()
+        gust_axis.clear()
 
-        canvas.create_text(
-            (left + right) / 2,
-            12,
-            text="Placeholder forecast; chart integration is planned for a later stage",
-            fill="#52647a",
-            font=("TkDefaultFont", 8),
-        )
-        canvas.create_line(left, top, left, bottom, fill="#7d8da1")
-        canvas.create_line(left, bottom, right, bottom, fill="#7d8da1")
-        canvas.create_text(15, (top + bottom) / 2, text="Temperature (°F)", angle=90,
-                           fill="#52647a", font=("TkDefaultFont", 8))
-        canvas.create_text(width - 13, (top + bottom) / 2, text="Wind gust (mph)", angle=270,
-                           fill="#52647a", font=("TkDefaultFont", 8))
-
-        temperatures = (52, 61, 72, 81, 84, 82)
-        gusts = (7, 11, 15, 18, 16, 14)
-        x_positions = [
-            left + (right - left) * index / (len(temperatures) - 1)
-            for index in range(len(temperatures))
+        day_date = date.fromisoformat(day)
+        timestamps = [
+            datetime.fromisoformat(f"{day}T{row['time']}")
+            for row in rows
         ]
-        temp_points = []
-        gust_points = []
-        for x, temperature, gust in zip(x_positions, temperatures, gusts):
-            temp_y = bottom - (temperature - 40) / 60 * (bottom - top)
-            gust_y = bottom - gust / 30 * (bottom - top)
-            temp_points.extend((x, temp_y))
-            gust_points.extend((x, gust_y))
-        canvas.create_line(*temp_points, fill="#d55e00", width=2, smooth=True)
-        canvas.create_line(*gust_points, fill="#2878b5", width=2, smooth=True)
+        temperatures = [
+            row["temperature"] if row["temperature"] is not None else math.nan
+            for row in rows
+        ]
+        gusts = [
+            row["wind_gust"] if row["wind_gust"] is not None else math.nan
+            for row in rows
+        ]
 
-        for label, color in (("Temperature (°F)", "#d55e00"), ("Gust (mph)", "#2878b5")):
-            y = height - 10 if label.startswith("Temperature") else height - 10
-            x = left + 10 if label.startswith("Temperature") else left + 145
-            canvas.create_rectangle(x, y - 5, x + 10, y + 3, fill=color, outline=color)
-            canvas.create_text(x + 15, y - 1, text=label, anchor="w", fill="#52647a",
-                               font=("TkDefaultFont", 8))
+        shift_start = datetime.combine(day_date, datetime.min.time()).replace(hour=7)
+        shift_end = datetime.combine(day_date, datetime.min.time()).replace(hour=17)
+        temperature_axis.axvspan(
+            shift_start,
+            shift_end,
+            color="#dceef8",
+            alpha=0.65,
+            label="Active shift 07:00-17:00",
+            zorder=0,
+        )
+        temperature_axis.plot(
+            timestamps,
+            temperatures,
+            color="#d55e00",
+            marker="o",
+            markersize=3,
+            linewidth=1.8,
+            label="Temperature (°F)",
+            zorder=3,
+        )
+        gust_axis.plot(
+            timestamps,
+            gusts,
+            color="#2878b5",
+            marker="o",
+            markersize=3,
+            linewidth=1.8,
+            label="Wind gust (mph)",
+            zorder=4,
+        )
+
+        temperature_thresholds = (
+            (35, "35°F: concrete/roofing lower limit", "--"),
+            (40, "40°F: concrete Go / roofing boundary", ":"),
+            (89, "89°F: concrete upper Go limit", "--"),
+            (95, "95°F: roofing Caution starts", ":"),
+            (100, "100°F: roofing upper Caution limit", "--"),
+            (20, "20°F: cold-plan lower bound", "-."),
+        )
+        for value, label, style in temperature_thresholds:
+            temperature_axis.axhline(
+                value,
+                color="#a44a4a",
+                linestyle=style,
+                linewidth=0.9,
+                alpha=0.75,
+                label=label,
+            )
+
+        gust_thresholds = (
+            (16, "16 mph: roofing Caution starts", ":"),
+            (20, "20 mph: crane Caution / roofing No-Go", "--"),
+            (25, "25 mph: crane No-Go", "-."),
+        )
+        for value, label, style in gust_thresholds:
+            gust_axis.axhline(
+                value,
+                color="#416b91",
+                linestyle=style,
+                linewidth=0.9,
+                alpha=0.75,
+                label=label,
+            )
+
+        temperature_axis.set_title(day_date.strftime("%A, %B %d"))
+        temperature_axis.set_xlabel("Local time")
+        temperature_axis.set_ylabel("Temperature (°F)", color="#a84300")
+        gust_axis.set_ylabel("Wind gust (mph)", color="#205f91")
+        temperature_axis.tick_params(axis="y", labelcolor="#a84300")
+        gust_axis.tick_params(axis="y", labelcolor="#205f91")
+        temperature_axis.xaxis.set_major_locator(mdates.HourLocator(interval=3))
+        temperature_axis.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+        temperature_axis.set_xlim(
+            datetime.combine(day_date, datetime.min.time()),
+            datetime.combine(day_date + timedelta(days=1), datetime.min.time()),
+        )
+        temperature_axis.grid(axis="y", linestyle=":", alpha=0.35)
+        temperature_axis.legend(loc="upper left", fontsize=6, framealpha=0.8)
+        gust_axis.legend(loc="upper right", fontsize=6, framealpha=0.8)
+        gust_axis.patch.set_visible(False)
+        self.chart_canvas.draw_idle()
+        self.chart_toolbar.update()
 
     @staticmethod
     def _format_hourly_value(value, unit, decimals=1):
@@ -813,6 +878,7 @@ class WeatherPlannerApp:
                     *activity_cells,
                 ),
             )
+        self._update_weather_chart(day, rows)
 
     def _start_fetch(self):
         if self.fetch_in_progress:
