@@ -1,8 +1,16 @@
-"""Stage one placeholder layout for the Jobsite Weather Planner."""
+"""Stage two Open-Meteo integration for the Jobsite Weather Planner."""
 
-from datetime import date, timedelta
+import json
+import http.client
+import math
+import queue
+import threading
+from datetime import date, datetime, timedelta
 import tkinter as tk
 from tkinter import ttk
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 
 CITY_PRESETS = {
@@ -24,20 +32,114 @@ FORECASTS = [
 ]
 
 HOURLY_PLACEHOLDERS = [
-    ("07:00", 52, 7, 0.00),
-    ("09:00", 61, 11, 0.00),
-    ("11:00", 72, 15, 0.00),
-    ("13:00", 81, 18, 0.00),
-    ("15:00", 84, 16, 0.00),
-    ("16:00", 82, 14, 0.00),
+    {"time": "07:00", "temperature": 52, "wind_speed": 5, "wind_gust": 7, "precipitation": 0.00},
+    {"time": "09:00", "temperature": 61, "wind_speed": 8, "wind_gust": 11, "precipitation": 0.00},
+    {"time": "11:00", "temperature": 72, "wind_speed": 12, "wind_gust": 15, "precipitation": 0.00},
+    {"time": "13:00", "temperature": 81, "wind_speed": 15, "wind_gust": 18, "precipitation": 0.00},
+    {"time": "15:00", "temperature": 84, "wind_speed": 13, "wind_gust": 16, "precipitation": 0.00},
+    {"time": "16:00", "temperature": 82, "wind_speed": 11, "wind_gust": 14, "precipitation": 0.00},
 ]
 
+HOURLY_FIELDS = ("temperature_2m", "wind_speed_10m", "wind_gusts_10m", "precipitation")
 RATING_COLORS = {
     "Go": "#dff3e7",
     "Caution": "#fff0c2",
     "No-Go": "#f8d7da",
     "No rating": "#e9ecef",
 }
+
+
+class ForecastError(Exception):
+    """Raised when Open-Meteo cannot provide a usable forecast."""
+
+
+def fetch_forecast(latitude, longitude):
+    """Fetch and validate seven days of local hourly Open-Meteo data."""
+    params = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "hourly": ",".join(HOURLY_FIELDS),
+        "forecast_days": 7,
+        "temperature_unit": "fahrenheit",
+        "wind_speed_unit": "mph",
+        "precipitation_unit": "inch",
+        "timezone": "auto",
+    }
+    request = Request(
+        f"https://api.open-meteo.com/v1/forecast?{urlencode(params)}",
+        headers={"User-Agent": "JobsiteWeatherPlanner/1.0"},
+    )
+    try:
+        with urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+        reason = getattr(error, "reason", error)
+        raise ForecastError(
+            f"Open-Meteo request failed: {reason}. "
+            "Check network access and system certificate settings."
+        ) from error
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise ForecastError("Open-Meteo returned an unreadable response.") from error
+
+    if not isinstance(payload, dict):
+        raise ForecastError("Open-Meteo returned an invalid response.")
+    if payload.get("error"):
+        reason = payload.get("reason")
+        raise ForecastError(f"Open-Meteo rejected the request: {reason or 'invalid parameters'}.")
+
+    hourly = payload.get("hourly")
+    if not isinstance(hourly, dict):
+        raise ForecastError("Open-Meteo did not return hourly forecast data.")
+
+    times = hourly.get("time")
+    if not isinstance(times, list) or not times:
+        raise ForecastError("Open-Meteo returned no hourly forecast times.")
+
+    columns = {}
+    for field in HOURLY_FIELDS:
+        values = hourly.get(field)
+        if not isinstance(values, list) or len(values) != len(times):
+            raise ForecastError(f"Open-Meteo returned incomplete {field} data.")
+        columns[field] = values
+
+    days = {}
+    for index, timestamp in enumerate(times):
+        if not isinstance(timestamp, str) or "T" not in timestamp:
+            raise ForecastError("Open-Meteo returned an invalid forecast timestamp.")
+        day, time_label = timestamp.split("T", 1)
+        row = {
+            "time": time_label,
+            "temperature": columns["temperature_2m"][index],
+            "wind_speed": columns["wind_speed_10m"][index],
+            "wind_gust": columns["wind_gusts_10m"][index],
+            "precipitation": columns["precipitation"][index],
+        }
+        for field in ("temperature", "wind_speed", "wind_gust", "precipitation"):
+            value = row[field]
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ForecastError(f"Open-Meteo returned invalid {field} data.")
+        try:
+            parsed_timestamp = datetime.fromisoformat(timestamp)
+        except ValueError as error:
+            raise ForecastError("Open-Meteo returned an invalid forecast timestamp.") from error
+        day = parsed_timestamp.date().isoformat()
+        time_label = parsed_timestamp.strftime("%H:%M")
+        row["time"] = time_label
+        days.setdefault(day, []).append(row)
+
+    if not days:
+        raise ForecastError("Open-Meteo returned no forecast days.")
+
+    return {
+        "days": days,
+        "timezone": payload.get("timezone") or "Local time",
+        "latitude": payload.get("latitude", None),
+        "longitude": payload.get("longitude", None),
+    }
 
 
 class WeatherPlannerApp:
@@ -53,9 +155,13 @@ class WeatherPlannerApp:
         self.longitude_var = tk.StringVar(value=f"{CITY_PRESETS['Provo, UT'][1]:.4f}")
         self.cold_plan_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(
-            value="Stage one preview: all displayed weather and ratings are placeholder data."
+            value="Stage two ready: fetch live weather; activity ratings are still placeholder data."
         )
         self.selected_day = 0
+        self.forecast_days = None
+        self.forecast_timezone = None
+        self.fetch_queue = queue.Queue()
+        self.fetch_in_progress = False
 
         self._configure_styles()
         self._build_header()
@@ -63,6 +169,7 @@ class WeatherPlannerApp:
         self._build_status()
         self._build_forecast_layout()
         self._draw_chart_placeholder()
+        self.root.after(100, self._poll_fetch_results)
 
     def _configure_styles(self):
         style = ttk.Style(self.root)
@@ -122,11 +229,12 @@ class WeatherPlannerApp:
             row=1, column=2, sticky="ew", padx=(0, 12)
         )
 
-        ttk.Button(
+        self.fetch_button = ttk.Button(
             controls,
             text="Fetch Forecast",
-            command=self._show_mockup_status,
-        ).grid(row=1, column=3, sticky="ew", padx=(0, 16))
+            command=self._start_fetch,
+        )
+        self.fetch_button.grid(row=1, column=3, sticky="ew", padx=(0, 16))
 
         ttk.Checkbutton(
             controls,
@@ -158,14 +266,13 @@ class WeatherPlannerApp:
         self.days_panel = ttk.Frame(body, style="Card.TFrame", padding=14)
         self.days_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         self.days_panel.columnconfigure(0, weight=1)
-        ttk.Label(self.days_panel, text="Seven-day forecast", style="Section.TLabel").grid(
+        self.days_heading = ttk.Label(
+            self.days_panel, text="Seven-day forecast", style="Section.TLabel"
+        )
+        self.days_heading.grid(
             row=0, column=0, sticky="w", pady=(0, 10)
         )
-
-        today = date.today()
-        for index, forecast in enumerate(FORECASTS):
-            forecast_date = today + timedelta(days=index)
-            self._add_day_card(index, forecast_date, forecast)
+        self._render_forecast_cards()
 
         self.detail_panel = ttk.Frame(body, style="Card.TFrame", padding=14)
         self.detail_panel.grid(row=0, column=1, sticky="nsew")
@@ -173,72 +280,151 @@ class WeatherPlannerApp:
         self.detail_panel.rowconfigure(3, weight=1)
         self._build_day_detail()
 
-    def _add_day_card(self, index, forecast_date, forecast):
+    def _get_day_entries(self):
+        if self.forecast_days is None:
+            today = date.today()
+            entries = []
+            for index, forecast in enumerate(FORECASTS):
+                day = (today + timedelta(days=index)).isoformat()
+                summary = {
+                    "high": f"{forecast['high']} °F",
+                    "low": f"{forecast['low']} °F",
+                    "gust": f"{forecast['gust']} mph",
+                    "precip_total": f"{forecast['precip_total']:.2f} in",
+                    "ratings": forecast["ratings"],
+                }
+                entries.append((day, HOURLY_PLACEHOLDERS, summary, True))
+            return entries
+
+        entries = []
+        for day, rows in sorted(self.forecast_days.items()):
+            summary = {
+                "high": self._format_aggregate(rows, "temperature", max, "°F"),
+                "low": self._format_aggregate(
+                    [row for row in rows if row["time"] < "07:00"],
+                    "temperature",
+                    min,
+                    "°F",
+                ),
+                "gust": self._format_aggregate(rows, "wind_gust", max, "mph"),
+                "precip_total": self._format_precipitation_total(rows),
+            }
+            entries.append((day, rows, summary, False))
+        return entries
+
+    @staticmethod
+    def _format_aggregate(rows, field, operation, unit):
+        values = [row[field] for row in rows if row[field] is not None]
+        if not values:
+            return "Unavailable"
+        result = operation(values)
+        prefix = "Partial: " if len(values) != len(rows) else ""
+        return f"{prefix}{result:.1f} {unit}"
+
+    @staticmethod
+    def _format_precipitation_total(rows):
+        values = [row["precipitation"] for row in rows if row["precipitation"] is not None]
+        if not values:
+            return "Unavailable"
+        prefix = "Partial: " if len(values) != len(rows) else ""
+        return f"{prefix}{sum(values):.2f} in"
+
+    def _render_forecast_cards(self):
+        for child in self.days_panel.winfo_children():
+            if child is not self.days_heading:
+                child.destroy()
+
+        entries = self._get_day_entries()
+        for index, entry in enumerate(entries):
+            day, summary, is_placeholder = entry[0], entry[2], entry[3]
+            try:
+                forecast_date = date.fromisoformat(day)
+            except ValueError:
+                forecast_date = day
+            rating_values = summary.get("ratings") if is_placeholder else None
+            self._add_day_card(index, forecast_date, summary, rating_values)
+            if index < len(entries) - 1:
+                ttk.Separator(self.days_panel, orient="horizontal").grid(
+                    row=index * 2 + 2, column=0, sticky="ew", pady=1
+                )
+
+        if self.forecast_days is not None and len(entries) != 7:
+            self.status_var.set(
+                f"Forecast loaded with {len(entries)} days; Open-Meteo did not return seven."
+            )
+
+    def _add_day_card(self, index, forecast_date, forecast, ratings):
         card = ttk.Frame(self.days_panel, style="Card.TFrame", padding=(8, 5))
         card.grid(row=index * 2 + 1, column=0, sticky="ew", pady=2)
         card.columnconfigure(1, weight=1)
 
-        day_name = forecast_date.strftime("%a, %b %d")
+        day_name = (
+            forecast_date.strftime("%a, %b %d")
+            if isinstance(forecast_date, date)
+            else str(forecast_date)
+        )
         ttk.Label(card, text=day_name, width=11, style="Metric.TLabel").grid(
             row=0, column=0, rowspan=2, sticky="w", padx=(0, 7)
         )
         ttk.Label(
             card,
-            text=f"High {forecast['high']} °F  |  Low {forecast['low']} °F",
+            text=f"High {forecast['high']}  |  Overnight low {forecast['low']}",
             style="Muted.TLabel",
         ).grid(row=0, column=1, sticky="w")
         ttk.Label(
             card,
-            text=f"Gust {forecast['gust']} mph  |  Precipitation total {forecast['precip_total']:.2f} in",
+            text=f"Maximum gust {forecast['gust']}  |  Precipitation total {forecast['precip_total']}",
             style="Muted.TLabel",
         ).grid(row=1, column=1, sticky="w", pady=(2, 0))
 
-        ratings = ttk.Frame(card, style="Card.TFrame")
-        ratings.grid(row=0, column=2, rowspan=2, sticky="e", padx=(6, 0))
-        for activity, rating in zip(("Crane", "Concrete", "Roofing"), forecast["ratings"]):
-            tk.Label(
-                ratings,
-                text=f"{activity}: {rating}",
-                background=RATING_COLORS[rating],
-                foreground="#172b4d",
-                padx=5,
-                pady=2,
-                font=("TkDefaultFont", 8, "bold"),
-            ).pack(anchor="e", pady=1)
-
-        ttk.Separator(self.days_panel, orient="horizontal").grid(
-            row=index * 2 + 2, column=0, sticky="ew", pady=1
-        )
+        ratings_frame = ttk.Frame(card, style="Card.TFrame")
+        ratings_frame.grid(row=0, column=2, rowspan=2, sticky="e", padx=(6, 0))
+        if ratings:
+            for activity, rating in zip(("Crane", "Concrete", "Roofing"), ratings):
+                tk.Label(
+                    ratings_frame,
+                    text=f"{activity}: {rating} (placeholder)",
+                    background=RATING_COLORS[rating],
+                    foreground="#172b4d",
+                    padx=5,
+                    pady=2,
+                    font=("TkDefaultFont", 8, "bold"),
+                ).pack(anchor="e", pady=1)
+        else:
+            for activity in ("Crane lifts", "Concrete pours", "Roofing"):
+                ttk.Label(
+                    ratings_frame,
+                    text=f"{activity}: Stage 3 pending",
+                    style="Muted.TLabel",
+                ).pack(anchor="e")
 
     def _build_day_detail(self):
         detail_header = ttk.Frame(self.detail_panel, style="Card.TFrame")
         detail_header.grid(row=0, column=0, sticky="ew")
         detail_header.columnconfigure(0, weight=1)
 
-        day_label = (date.today() + timedelta(days=self.selected_day)).strftime("%A, %B %d")
-        ttk.Label(detail_header, text=f"Day detail: {day_label}", style="Section.TLabel").grid(
-            row=0, column=0, sticky="w"
-        )
-        ttk.Label(
-            detail_header,
-            text=f"Pre-shift overnight low: {FORECASTS[self.selected_day]['low']} °F",
-            style="Metric.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(7, 0))
+        self.detail_date_label = ttk.Label(detail_header, style="Section.TLabel")
+        self.detail_date_label.grid(row=0, column=0, sticky="w")
+        self.timezone_label = ttk.Label(detail_header, style="Muted.TLabel")
+        self.timezone_label.grid(row=0, column=1, sticky="e")
+        self.overnight_label = ttk.Label(detail_header, style="Metric.TLabel")
+        self.overnight_label.grid(row=1, column=0, sticky="w", pady=(7, 0))
 
         metrics = ttk.Frame(self.detail_panel, style="Card.TFrame")
         metrics.grid(row=1, column=0, sticky="ew", pady=(12, 12))
-        selected = FORECASTS[self.selected_day]
-        for column, (label, value) in enumerate(
+        self.metric_values = {}
+        for column, (key, label) in enumerate(
             (
-                ("Daily high", f"{selected['high']} °F"),
-                ("Maximum gust", f"{selected['gust']} mph"),
-                ("Daily precipitation total", f"{selected['precip_total']:.2f} in"),
+                ("high", "Daily high"),
+                ("gust", "Maximum gust"),
+                ("precip_total", "Daily precipitation total"),
             )
         ):
             metric = ttk.Frame(metrics, style="Card.TFrame", padding=(8, 5))
             metric.grid(row=0, column=column, sticky="ew", padx=(0, 8))
             ttk.Label(metric, text=label, style="Muted.TLabel").pack(anchor="w")
-            ttk.Label(metric, text=value, style="Metric.TLabel").pack(anchor="w", pady=(3, 0))
+            self.metric_values[key] = ttk.Label(metric, style="Metric.TLabel")
+            self.metric_values[key].pack(anchor="w", pady=(3, 0))
             metrics.columnconfigure(column, weight=1)
 
         ttk.Label(self.detail_panel, text="Hourly conditions", style="Section.TLabel").grid(
@@ -247,32 +433,28 @@ class WeatherPlannerApp:
         table_frame = ttk.Frame(self.detail_panel, style="Card.TFrame")
         table_frame.grid(row=3, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1)
-        table = ttk.Treeview(
+        table_frame.rowconfigure(0, weight=1)
+        self.hourly_table = ttk.Treeview(
             table_frame,
-            columns=("time", "temperature", "wind", "precipitation"),
+            columns=("time", "temperature", "wind_speed", "wind_gust", "precipitation"),
             show="headings",
-            height=6,
+            height=8,
         )
         for column, heading, width in (
             ("time", "Time (local)", 90),
             ("temperature", "Temperature (°F)", 130),
-            ("wind", "Wind gust (mph)", 125),
-            ("precipitation", "Precipitation (in/hr)", 155),
+            ("wind_speed", "Wind speed (mph)", 120),
+            ("wind_gust", "Wind gust (mph)", 120),
+            ("precipitation", "Precipitation (in/hr)", 150),
         ):
-            table.heading(column, text=heading)
-            table.column(column, width=width, anchor="center")
-        table.grid(row=0, column=0, sticky="ew")
-        for time_label, temperature, gust, precipitation in HOURLY_PLACEHOLDERS:
-            table.insert(
-                "",
-                "end",
-                values=(
-                    time_label,
-                    f"{temperature} °F",
-                    f"{gust} mph",
-                    f"{precipitation:.2f} in/hr",
-                ),
-            )
+            self.hourly_table.heading(column, text=heading)
+            self.hourly_table.column(column, width=width, anchor="center")
+        self.hourly_table.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(
+            table_frame, orient="vertical", command=self.hourly_table.yview
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.hourly_table.configure(yscrollcommand=scrollbar.set)
 
         chart_frame = ttk.Frame(self.detail_panel, style="Card.TFrame")
         chart_frame.grid(row=4, column=0, sticky="ew", pady=(12, 0))
@@ -288,6 +470,7 @@ class WeatherPlannerApp:
         )
         self.chart.pack(fill="x", expand=True)
         self.chart.bind("<Configure>", self._draw_chart_placeholder)
+        self._refresh_selected_day()
 
     def _draw_chart_placeholder(self, _event=None):
         canvas = self.chart
@@ -333,15 +516,144 @@ class WeatherPlannerApp:
             canvas.create_text(x + 15, y - 1, text=label, anchor="w", fill="#52647a",
                                font=("TkDefaultFont", 8))
 
+    @staticmethod
+    def _format_hourly_value(value, unit, decimals=1):
+        if value is None:
+            return "Unavailable"
+        return f"{value:.{decimals}f} {unit}"
+
+    def _refresh_selected_day(self):
+        entries = self._get_day_entries()
+        if not entries:
+            return
+        self.selected_day = min(self.selected_day, len(entries) - 1)
+        day, rows, summary, is_placeholder = entries[self.selected_day]
+        try:
+            formatted_day = date.fromisoformat(day).strftime("%A, %B %d")
+        except ValueError:
+            formatted_day = str(day)
+        self.detail_date_label.configure(text=f"Day detail: {formatted_day}")
+        self.timezone_label.configure(
+            text=f"Forecast timezone: {self.forecast_timezone or 'Placeholder local time'}"
+        )
+
+        if is_placeholder:
+            overnight_low = summary["low"]
+        else:
+            overnight_rows = [row for row in rows if row["time"] < "07:00"]
+            overnight_low = self._format_aggregate(
+                overnight_rows, "temperature", min, "°F"
+            )
+        self.overnight_label.configure(
+            text=f"Pre-shift overnight low (00:00-07:00): {overnight_low}"
+        )
+
+        if is_placeholder:
+            metric_text = {
+                "high": f"{summary['high']}",
+                "gust": f"{summary['gust']}",
+                "precip_total": f"{summary['precip_total']}",
+            }
+        else:
+            metric_text = {
+                "high": self._format_aggregate(rows, "temperature", max, "°F"),
+                "gust": self._format_aggregate(rows, "wind_gust", max, "mph"),
+                "precip_total": self._format_precipitation_total(rows),
+            }
+        for key, value in metric_text.items():
+            self.metric_values[key].configure(text=value)
+
+        self.hourly_table.delete(*self.hourly_table.get_children())
+        for row in rows:
+            self.hourly_table.insert(
+                "",
+                "end",
+                values=(
+                    row["time"],
+                    self._format_hourly_value(row["temperature"], "°F"),
+                    self._format_hourly_value(row["wind_speed"], "mph"),
+                    self._format_hourly_value(row["wind_gust"], "mph"),
+                    self._format_hourly_value(row["precipitation"], "in/hr", 2),
+                ),
+            )
+
+    def _start_fetch(self):
+        if self.fetch_in_progress:
+            return
+        try:
+            latitude = float(self.latitude_var.get().strip())
+            longitude = float(self.longitude_var.get().strip())
+        except ValueError:
+            self.status_var.set("Enter valid numeric latitude and longitude in degrees.")
+            return
+        if not math.isfinite(latitude) or not -90 <= latitude <= 90:
+            self.status_var.set("Latitude must be between -90 and 90 degrees.")
+            return
+        if not math.isfinite(longitude) or not -180 <= longitude <= 180:
+            self.status_var.set("Longitude must be between -180 and 180 degrees.")
+            return
+
+        self.fetch_in_progress = True
+        self.fetch_button.configure(state="disabled")
+        self.status_var.set("Fetching seven days of hourly data from Open-Meteo...")
+        worker = threading.Thread(
+            target=self._fetch_in_background,
+            args=(latitude, longitude),
+            daemon=True,
+        )
+        worker.start()
+
+    def _fetch_in_background(self, latitude, longitude):
+        try:
+            result = fetch_forecast(latitude, longitude)
+        except ForecastError as error:
+            self.fetch_queue.put(("error", str(error)))
+        except (ValueError, TypeError, KeyError) as error:
+            self.fetch_queue.put(
+                ("error", f"Open-Meteo returned unexpected forecast data: {error}")
+            )
+        else:
+            self.fetch_queue.put(("success", result))
+
+    def _poll_fetch_results(self):
+        try:
+            outcome, result = self.fetch_queue.get_nowait()
+        except queue.Empty:
+            outcome = None
+            result = None
+
+        if outcome is not None:
+            self.fetch_in_progress = False
+            self.fetch_button.configure(state="normal")
+            if outcome == "error":
+                self.status_var.set(
+                    f"{result} The last successfully loaded forecast is unchanged."
+                    if self.forecast_days is not None
+                    else result
+                )
+            else:
+                self.forecast_days = result["days"]
+                self.forecast_timezone = result["timezone"]
+                self.selected_day = 0
+                self._render_forecast_cards()
+                self._refresh_selected_day()
+                day_note = (
+                    ""
+                    if len(self.forecast_days) == 7
+                    else f" Open-Meteo returned {len(self.forecast_days)} of 7 requested days."
+                )
+                self.status_var.set(
+                    f"Live forecast loaded for {len(self.forecast_days)} days "
+                    f"({self.forecast_timezone}).{day_note} "
+                    "Daily activity ratings are pending Stage 3."
+                )
+
+        self.root.after(100, self._poll_fetch_results)
+
     def _select_city(self, _event=None):
         latitude, longitude = CITY_PRESETS[self.city_var.get()]
         self.latitude_var.set(f"{latitude:.4f}")
         self.longitude_var.set(f"{longitude:.4f}")
-
-    def _show_mockup_status(self):
-        self.status_var.set(
-            "Stage one preview: Fetch Forecast is a placeholder; live Open-Meteo data is not connected yet."
-        )
 
 
 def main():

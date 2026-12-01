@@ -17,3 +17,8 @@
 - Asked: Build only Stage 1 in `app.py` with placeholder data and unit-labeled values, briefly run it, log the request, and commit the work.
 - Changed: Added a Tkinter/ttk layout mockup with preset locations, editable coordinates, a cold-plan checkbox, seven placeholder forecast/rating cards, an hourly table, and a chart preview. Live fetching, rating calculations, clickable day details, and real chart integration remain for later stages. No currency field was added because job costing is out of scope in `spec.md`.
 - Worked: Yes. Pylance reported no errors, and the app stayed open for the brief startup check without syntax/import errors; it was then stopped intentionally.
+
+## 2026-11-30
+- Asked: Build Stage 2 live seven-day Open-Meteo fetching with specified units and offline handling, log the request, and commit the work.
+- Changed: Added asynchronous `urllib.request` fetching with the specified hourly fields, Fahrenheit/mph/inch units, automatic timezone, coordinate validation, response validation, live hourly and daily weather display, and clear network/API errors that preserve the last successful forecast. Live activity ratings remain labeled as pending Stage 3.
+- Worked: Yes. Pylance and `py_compile` reported no syntax errors; mocked seven-day API and offline cases passed; the Tkinter window stayed running during a brief startup check. The live endpoint could not be verified because this environment's Python certificate trust failed SSL verification; the failure is surfaced clearly and verification is not bypassed.
